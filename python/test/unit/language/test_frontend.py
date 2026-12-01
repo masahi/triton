@@ -2365,39 +2365,52 @@ def test_cache_policy_ir_attrs():
     run_filecheck_test(kernel, args=(MockTensor(tl.float32), MockTensor(tl.float32), 128))
 
 
-@pytest.mark.parametrize("frontend", ["triton", "gluon"])
-@pytest.mark.parametrize("policy", ["tree", "sequential", "invalid"])
+@pytest.mark.parametrize("policy", [None, "tree", "sequential"])
 @pytest.mark.parametrize("op", ["reduce", "sum"])
-@pytest.mark.parametrize("axis,keep_dims", [(1, True), (None, False)])
-def test_reduction_in_thread_policy(frontend, policy, op, axis, keep_dims):
-    jit, lang = (triton.jit, tl) if frontend == "triton" else (gluon.jit, gl)
-    reduction = getattr(lang, op)
+@pytest.mark.parametrize("member", [False, True])
+def test_reduction_in_thread_policy_is_gluon_only(policy, op, member):
 
-    @jit
-    def combine(a, b, c, d):
-        return a + c, b + d
+    @triton.jit
+    def combine(a, b):
+        return a + b
 
-    @jit
-    def kernel(X, POLICY: lang.constexpr, AXIS: lang.constexpr, KEEP: lang.constexpr, TUPLE: lang.constexpr):
-        x = lang.load(X + lang.arange(0, 128)).reshape((4, 32))
-        if TUPLE:
-            lang.reduce((x, x), AXIS, combine, keep_dims=KEEP, in_thread_reduction=POLICY)
+    @triton.jit
+    def kernel(X, POLICY: tl.constexpr, OP: tl.constexpr, MEMBER: tl.constexpr):
+        x = tl.load(X + tl.arange(0, 128))
+        if MEMBER:
+            if OP == "sum":
+                if POLICY is None:
+                    x.sum(0)
+                else:
+                    x.sum(0, in_thread_reduction=POLICY)
+            else:
+                if POLICY is None:
+                    x.reduce(0, combine)
+                else:
+                    x.reduce(0, combine, in_thread_reduction=POLICY)
         else:
-            reduction(x, AXIS, keep_dims=KEEP, in_thread_reduction=POLICY)
+            if OP == "reduce":
+                if POLICY is None:
+                    tl.reduce(x, 0, combine)
+                else:
+                    tl.reduce(x, 0, combine, in_thread_reduction=POLICY)
+            else:
+                if POLICY is None:
+                    tl.sum(x, 0)
+                else:
+                    tl.sum(x, 0, in_thread_reduction=POLICY)
 
-    args = (MockTensor(tl.int32), policy, axis, keep_dims, op == "reduce")
-    if policy == "invalid":
+    args = (MockTensor(tl.int32), policy, op, member)
+    if policy is not None:
         with pytest.raises(CompilationError) as exc:
             run_parser(kernel, args=args)
         cause = exc.value
         while cause.__cause__ is not None:
             cause = cause.__cause__
-        assert "in_thread_reduction must be 'tree' or 'sequential'" in str(cause)
+        assert "unexpected keyword argument" in str(cause)
+        assert "in_thread_reduction" in str(cause)
     else:
         module = run_parser(kernel, args=args)
         assert module.verify()
         ir = module.str_nodebug()
-        if policy == "tree":
-            assert "in_thread_reduction" not in ir
-        else:
-            assert "in_thread_reduction = 1 : i32" in ir
+        assert "in_thread_reduction" not in ir

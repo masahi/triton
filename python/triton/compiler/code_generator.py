@@ -1595,6 +1595,14 @@ class CodeGenerator(ast.NodeVisitor):
         return nontrivial_values[0]
 
     def get_Attribute(self, lhs, attr):
+        if self.is_gluon and _is_triton_tensor(lhs) and attr in ("reduce", "sum"):
+            # Gluon shares the tensor class with TL, but these methods expose
+            # Gluon-only reduction scheduling options.
+            from triton.experimental.gluon import language as gl
+            fn = getattr(gl, attr)
+            if isinstance(fn, JITFunction):
+                return BoundJITMethod(lhs, fn)
+            return fn.__get__(lhs, type(lhs))
         if _is_triton_tensor(lhs) and attr == "T":
             return self.semantic.permute(lhs, (1, 0))
         # NOTE: special case ".value" for BC
